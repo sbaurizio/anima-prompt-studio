@@ -11,5 +11,8 @@ __pycache__/
 *.pyc
 *.part
 
+# local copies of the sources made before a change
+.backup/
+
 # offline character/artist data (CSV, thumbnails, tags.sqlite)
 data/

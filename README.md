@@ -40,6 +40,13 @@ plain Danbooru tags, so it works with any tag-based model.
   (`blue hair, twintails`) or series, sorted by popularity. *Add to tags*
   puts the character's name, series and appearance tags (or the artist as
   `@name`) at the top of the tag list. Searching never uses the internet.
+- **Several characters in the same prompt** — every character you add is a
+  separate entry, listed under *Characters in the prompt*: add as many as you
+  want, click one to *Replace selected* or *Remove selected*, or *Clear all*.
+  The people count follows who you add: two girls give `2girls, multiple
+  girls`, a girl and a boy `1girl, 1boy`, three characters also `group`. The
+  kind of each character is read from its own tags in the database (the ones
+  its solo posts have) and can be set by hand if it is wrong.
 - **Swap the character** — *Remove character tags* unchecks everything that
   describes who is in the picture (name, series, hair, eyes, ears, wings…)
   and keeps clothing, pose, expression and background. Add another
@@ -161,10 +168,47 @@ down to the extensions area and expand **Anima Prompt Studio**.
 5. **Send positive to Forge** and generate.
 
 You can also use **Remove character tags** on its own, next to *Refine with
-LLM*, **Remove clothing** to drop the outfit too, and **Remove from tags** to
+LLM*, **Remove clothing** to drop the outfit too, and **Remove selected** to
 take back the character or artist you added.
 
-### 5. Optional: a language model for *Refine* and *Expand idea*
+### 5. Several characters in one prompt
+
+1. Add the first character as above: it appears in *Characters in the prompt*
+   under the results table.
+2. Search the second one, click its row and press **Add to tags** again: it is
+   appended as a second entry, it does not replace the first.
+3. The count tags follow who you added, gender by gender: two girls give
+   `2girls, multiple girls`, a girl and a boy `1girl, 1boy`, and `solo` is
+   unchecked. From three characters up, `group` is added too. Untick *Keep the
+   people count right* to leave the count tags alone.
+   The *Gender* column shows what each character is, read from its own tags; if
+   the database is wrong or says nothing, click the row and set *Gender of the
+   selected character* by hand.
+4. To change one of them, click its row in *Characters in the prompt* and
+   press **Replace selected** (or **Remove selected** for just that one).
+   **Clear all** removes every character at once.
+
+The characters stay in the list when you tag another image, so you can try
+the same two characters in different scenes.
+
+A few things to keep in mind:
+
+- **Traits can mix.** With plain tags the model may put one character's hair
+  colour on the other. The extension keeps every character's appearance tags
+  separate (`blue hair` for the first and `blue hair` for the second stay two
+  tags), which helps, but the order inside the prompt is all it controls.
+- **The same tag is one checkbox.** A tag shared by two characters appears
+  once in the tag list: unchecking it removes it from both.
+- **Max tags.** Every character brings its appearance tags, and they count
+  toward *Settings → Output → Max tags* (80 by default): raise it if the scene
+  tags start disappearing from the end of the prompt.
+- **Unknown characters.** The kind of a character comes from the tags the
+  database lists for it, which exist for 89% of the characters with 200 to 999
+  posts and 97% of the more popular ones; below 50 posts the data is mostly
+  empty. Unknown characters follow the kind the image already had — use the
+  *Gender* control if that is not what you want.
+
+### 6. Optional: a language model for *Refine* and *Expand idea*
 
 1. Start your server (LM Studio, Ollama, Jan…) and load a model.
 2. In **Settings → Inference server**, set its address (examples in
@@ -317,16 +361,53 @@ Open **Characters & artists (offline)** under the tag list.
 3. **Add to tags** puts them at the start of the tag list; the Positive prompt
    rebuilds itself (default prefix, parentheses escaping and duplicate
    removal from *Settings → Output* apply). Then **Send positive to Forge**.
-   - *Replace the previous character/artist* (on by default): a new character
-     replaces the character added before, a new artist the artist added before,
-     so you can have one of each.
+   - A **character** is added as its own entry in *Characters in the prompt*,
+     below the results: add as many as you want, one after the other. Adding
+     the same character twice updates that entry instead of duplicating it.
+   - An **artist** replaces the previous one (*Replace the previous artist*, on
+     by default): the prompt has one artist, as before.
+   - *Keep the people count right* (on by default, characters only): the count
+     tags follow the characters of the list, gender by gender — two girls give
+     `2girls, multiple girls`, a girl and a boy `1girl, 1boy`, two boys
+     `2boys, multiple boys`, and from three characters up `group` is added
+     too. `solo` is unchecked from two characters up. One character is only
+     touched when the list is the whole picture (a female scene whose only
+     character you swap for a male one becomes `1boy`).
+     - The kind of each character is read from the tags the database lists for
+       it, which come from its solo posts and start with `1girl`, `1boy` or
+       `1other` (`no humans` for a character that is not a person: it does not
+       count). The column *Gender* shows it. When the database says nothing
+       (mostly characters with fewer than 50 posts) the character follows the
+       kind the image already had, and the count tags of the image are left
+       alone if it has none of its own.
+     - Click a row and use *Gender of the selected character* to correct it by
+       hand: `auto` keeps what the tags say, `female`/`male` force it.
+     - The count tag that came with a character's own tags is not added as one
+       of its look tags any more: the count is this box's job. Untick the box
+       to leave every count tag exactly as it is.
    - *Remove the image's character tags when adding a character* (on by
      default): see below.
-4. **Remove from tags** takes out the character (or artist, depending on
-   *Type*) added from the browser. Tags that were also in the image stay.
+4. *Characters in the prompt* lists what was added. Click a row to select that
+   character, then:
+   - **Replace selected** gives it the tags in *Tags to add* (useful to change
+     the look of one character without touching the others);
+   - **Remove selected** takes out that character only (with nothing selected,
+     the last one); **Clear all** empties the list. Tags that were also in the
+     image stay.
+
+The order in the prompt is the order of the list: first character, second
+character, then the rest of the tags. When two characters share a tag
+(`blue hair`), the prompt keeps it once at the first character and once at the
+second, since that is what they each look like; the tag list itself shows it
+only once, so unchecking it removes it from both.
+
+The people count tags are kept in step with the list: adding a second girl turns
+`1girl` into `2girls`, a third one into `3girls` plus `group`, and removing one
+turns it back and re-checks `solo`/`1girl`. Anything you changed by hand in that
+box is set again the next time a character is added or removed.
 
 Tags added from the browser stay in the list when you tag another image or
-analyze another post, so you can try the same character in different scenes.
+analyze another post, so you can try the same characters in different scenes.
 
 **Remove character tags** (next to *Refine with LLM*) unchecks the tags of the
 character in the image or post, which you can check again by hand:
@@ -394,6 +475,10 @@ The same instructions are sent to every model, whatever server you use. They
 ask for comma-separated Danbooru tags (*Refine*, *Expand idea*) or a single
 English paragraph (*as natural language*). Bigger models follow them more
 reliably; very small models may need a second try.
+
+*Refine with LLM* sends the whole tag list back as it is, so with several
+characters it can drop a repeated tag or reorder them: the character entries
+are not sent, only the tags. Refine after you are happy with the characters.
 
 *Disable thinking* (on by default) stops reasoning models (Qwen3, Gemma 4,
 DeepSeek-R1 style…) from "thinking" for hundreds of tokens before answering,

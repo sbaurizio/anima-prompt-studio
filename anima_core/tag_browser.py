@@ -17,6 +17,8 @@ from typing import Iterator
 
 import requests
 
+from .character_tags import gender_of, is_count_tag
+
 EXT_DIR = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_DATA_DIR = EXT_DIR / "data"
 
@@ -174,13 +176,24 @@ class TagBrowser:
 
 
 def entry_tags(mode: str, row: dict, with_tags: bool) -> list[str]:
-    """Raw tags of a result row; escaping is done later by build_positive."""
+    """Raw tags of a result row; escaping is done later by build_positive.
+
+    The count tags ("1girl", "solo"…) are left out: they describe the whole
+    picture, not the character's look, and the people count is handled on its
+    own (see `character_tags.people_count`).
+    """
     if mode == ARTISTS:
         return ["@" + row["trigger"].strip()]
     tags = [s.strip() for s in (row.get("trigger") or "").split(",") if s.strip()]
     if with_tags:
-        tags += [t.strip() for t in (row.get("core_tags") or "").split(",") if t.strip()]
+        tags += [t.strip() for t in (row.get("core_tags") or "").split(",")
+                 if t.strip() and not is_count_tag(t)]
     return list(dict.fromkeys(tags))
+
+
+def gender_of_row(row: dict) -> str | None:
+    """The kind of a result row ("girl", "boy", "other", "none") or None."""
+    return gender_of((row.get("core_tags") or "").split(","))
 
 
 def download_data(dest: pathlib.Path) -> Iterator[str]:

@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from typing import Any, Iterable
 
-from .textutils import KAOMOJI, dedupe_ci, normalize_tags
+from .textutils import KAOMOJI, ci_key, dedupe_ci, normalize_tag, normalize_tags
 
 # Tags about text and marks drawn on the picture (watermarks, signatures,
 # usernames, logos): they make the model draw them, so they are left out.
@@ -48,15 +48,23 @@ def rating_label(code: str) -> str:
     return RATING_LABEL.get((code or "").lower().strip(), code or "unknown")
 
 
-def build_positive(tags: Iterable[str], cfg) -> str:
-    """Join the default prefix with the normalized tags."""
+def build_positive(tags: Iterable[str], cfg, dedupe: bool | None = None) -> str:
+    """Join the default prefix with the normalized tags.
+
+    `dedupe`: False keeps a repeated tag (two characters that share "blue
+    hair" keep one each), None follows *Settings → Output*.
+    """
     opts = {
         "underscores": bool(cfg.get("output", "underscores", default=False)),
         "escape_parens": bool(cfg.get("output", "escape_parens", default=True)),
     }
-    body = normalize_tags(tags, **opts)
-    if cfg.get("output", "dedupe", default=True):
-        body = dedupe_ci(body)
+    if dedupe is None:
+        dedupe = bool(cfg.get("output", "dedupe", default=True))
+    if dedupe:
+        body = dedupe_ci(normalize_tags(tags, **opts))
+    else:
+        # normalize one tag at a time: normalize_tags would drop the duplicates
+        body = [t for t in (normalize_tag(x, **opts) for x in tags) if t]
 
     limit = int(cfg.get("output", "max_tags", default=80) or 0)
     if limit and len(body) > limit:
@@ -66,7 +74,13 @@ def build_positive(tags: Iterable[str], cfg) -> str:
     prefix_tags = normalize_tags(
         [p.strip() for p in prefix.split(",") if p.strip()], **opts
     )
-    merged = dedupe_ci(prefix_tags + body) if prefix_tags else body
+    if prefix_tags:
+        # the prefix never repeats a tag of the body, and the body is left as is
+        body_keys = {ci_key(t) for t in body}
+        prefix_tags = [t for t in dedupe_ci(prefix_tags) if ci_key(t) not in body_keys]
+        merged = prefix_tags + body
+    else:
+        merged = body
     return ", ".join(merged)
 
 

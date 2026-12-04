@@ -35,6 +35,8 @@ LOG_PATH = EXT_DIR / "anima.log"
 AVAILABLE = False
 BOOT_ERROR = ""
 
+EXT_VERSION = "?"
+
 CFG = None
 TAGGER_SERVICE = None
 BOORU = None
@@ -70,11 +72,14 @@ try:
     sys.modules["anima_core"] = _mod
     _spec.loader.exec_module(_mod)
 
+    from anima_core import __version__ as EXT_VERSION             # noqa: E402
     from anima_core import prompt_builder as pb                     # noqa: E402
     from anima_core.booru import (BlockedError, BooruClient,         # noqa: E402
                                   parse_pasted, parse_post_id)
     from anima_core import tag_browser as tb                        # noqa: E402
-    from anima_core.character_tags import character_tags, clothing_tags  # noqa: E402
+    from anima_core.character_tags import (character_tags, clothing_tags,  # noqa: E402
+                                           gender_of, people_count,
+                                           key as tag_key)
     from anima_core.config import DEFAULTS, MODELS_DIR, Config      # noqa: E402
     from anima_core.llm import LLMClient                            # noqa: E402
     from anima_core.prompts import PromptEngine                     # noqa: E402
@@ -264,6 +269,10 @@ _CSS = """
    reorder the rows on screen only, and a click would then pick the wrong one */
 #anima_br_txt2img thead, #anima_br_img2img thead { pointer-events: none; }
 #anima_br_txt2img thead .sort-button, #anima_br_img2img thead .sort-button { display: none; }
+/* the same for the characters of the prompt: a row is selected by position */
+#anima_slots_txt2img thead, #anima_slots_img2img thead { pointer-events: none; }
+#anima_slots_txt2img thead .sort-button,
+#anima_slots_img2img thead .sort-button { display: none; }
 """
 
 # Gradio 4's table draws only the rows in view: if it is scrolled down when
@@ -342,18 +351,104 @@ def _split_tags(text: str) -> list[str]:
     return [t.strip() for t in (text or "").split(",") if t.strip()]
 
 
-# The tag list is built from two parts, kept per tab in a gr.State:
-#   base  - tags from the image, the Danbooru post or the idea (with categories)
-#   added - tags added from the character/artist browser, one entry per type
-# Tagging a new image replaces `base` but keeps what was added from the browser.
+# The tag list is built from three parts, kept per tab in a gr.State:
+#   base    - tags from the image, the Danbooru post or the idea (with categories)
+#   slots   - characters added from the browser, one entry per character
+#   artists - the artist added from the browser (still one at a time)
+# Tagging a new image replaces `base` but keeps the characters and the artist.
+# "auto" holds the count tags ("2girls"…) that follow the number of characters.
 
 def _new_meta() -> dict:
-    return {"base": [], "cats": {}, "added": {tb.CHARACTERS: [], tb.ARTISTS: []}}
+    return {"base": [], "cats": {}, "slots": [], "artists": [],
+            "auto": {"add": [], "remove": []}}
+
+
+def _slot(mode: str, name: str, series: str, tags: list[str], gender: str | None = None) -> dict:
+    # gender: "girl" / "boy" / "other" / "none" (not a person) / None (unknown)
+    return {"mode": mode, "name": name, "series": series, "tags": list(tags),
+            "gender": gender, "force": None}
+
+
+def _upgrade_meta(meta) -> dict | None:
+    """Accept the old shape too: one flat list per type, no character entries."""
+    if not isinstance(meta, dict) or "slots" in meta:
+        return meta
+    out = _new_meta()
+    out["base"] = list(meta.get("base") or [])
+    out["cats"] = dict(meta.get("cats") or {})
+    added = meta.get("added") or {}
+    old = [t for t in (added.get(tb.CHARACTERS) or [])]
+    if old:
+        out["slots"] = [_slot(tb.CHARACTERS, "", "", old)]
+    out["artists"] = list(added.get(tb.ARTISTS) or [])
+    return out
+
+
+def _slot_tags(meta: dict) -> list[str]:
+    """Tags of every character added from the browser, in the order added."""
+    out: list[str] = []
+    for slot in meta["slots"]:
+        out.extend(slot["tags"])
+    return out
+
+
+def _browser_tags(meta: dict) -> list[str]:
+    return _slot_tags(meta) + list(meta["artists"])
 
 
 def _choices(meta: dict) -> list[str]:
-    added = meta["added"]
-    return list(dict.fromkeys(added[tb.CHARACTERS] + added[tb.ARTISTS] + meta["base"]))
+    """Every tag the checkbox list can show (one entry per tag, as Gradio needs)."""
+    return list(dict.fromkeys(meta["auto"]["add"] + _browser_tags(meta) + meta["base"]))
+
+
+def _compose(meta: dict, checked) -> list[str]:
+    """The checked tags in prompt order, characters' tags kept one per character.
+
+    The checkbox list can hold a tag only once, so two characters that share
+    "blue hair" would lose it for the second one: the prompt is rebuilt from
+    the character entries instead, which keeps it twice.
+    """
+    checked = list(checked or [])
+    if not meta or not meta["slots"]:
+        return checked
+    chosen = {tag_key(t) for t in checked}
+    out = [t for t in meta["auto"]["add"] if tag_key(t) in chosen]
+    for slot in meta["slots"]:
+        out.extend(t for t in slot["tags"] if tag_key(t) in chosen)
+    out.extend(t for t in meta["artists"] if tag_key(t) in chosen)
+    seen = {tag_key(t) for t in out}
+    picked = set(checked)
+    for t in meta["base"]:
+        if t in picked and tag_key(t) not in seen:
+            out.append(t)
+            seen.add(tag_key(t))
+    return out
+
+
+def _effective_gender(slot: dict) -> str | None:
+    """The kind of a character: the one chosen by hand, else the one from the tags."""
+    return slot.get("force") or slot.get("gender")
+
+
+def _sync_count(meta: dict, checked, enabled) -> list[str]:
+    """Keep the people count tags in step with the characters added.
+
+    Tags added by a previous run are dropped and the ones it unchecked are given
+    back, then the rule is applied again. Returns the checked tags.
+    """
+    checked = list(checked or [])
+    old = meta.get("auto") or {"add": [], "remove": []}
+    checked = [t for t in checked if t not in old["add"]]
+    checked += [t for t in old["remove"] if t not in checked and t in meta["base"]]
+    add: list[str] = []
+    remove: list[str] = []
+    if enabled and meta["slots"]:
+        remove, add = people_count(meta["base"],
+                                   [_effective_gender(s) for s in meta["slots"]])
+        checked = [t for t in checked if t not in remove]
+        checked += add
+    meta["auto"] = {"add": add, "remove": remove}
+    return checked
 
 
 def _tags_out(meta: dict, checked) -> tuple:
@@ -361,18 +456,19 @@ def _tags_out(meta: dict, checked) -> tuple:
     choices = _choices(meta)
     checked = set(checked or [])
     value = [t for t in choices if t in checked]
-    return gr.update(choices=choices, value=value), do_rebuild(value)
+    return gr.update(choices=choices, value=value), do_rebuild(value, meta)
 
 
-def _set_base(meta, tags: list[str], cats: dict[str, str]) -> tuple:
+def _set_base(meta, tags: list[str], cats: dict[str, str], count=True) -> tuple:
     """New tags from the image/post/idea; browser tags stay. Returns (tags update, positive, meta)."""
-    meta = dict(meta or _new_meta())
+    meta = _copy_meta(meta)
     meta.update(base=list(tags), cats=dict(cats))
-    update, positive = _tags_out(meta, _choices(meta))
+    checked = _sync_count(meta, _choices(meta), count)
+    update, positive = _tags_out(meta, checked)
     return update, positive, meta
 
 
-def do_tag_image(img, gen_thr, char_thr, meta):
+def do_tag_image(img, gen_thr, char_thr, meta, count=True):
     """Image -> tags with the local tagger. Returns tags, positive, negative, status, meta."""
     if img is None:
         return gr.update(), gr.update(), gr.update(), "⚠️ load an image first", meta
@@ -397,7 +493,7 @@ def do_tag_image(img, gen_thr, char_thr, meta):
         data = pb.from_tagger(pred, CFG)
         tags = data["tags"]
         cats = {t: "character" for t, _ in pred.get("character", [])}
-        update, positive, meta = _set_base(meta, tags, cats)
+        update, positive, meta = _set_base(meta, tags, cats, count)
         return (
             update,
             positive,
@@ -411,7 +507,7 @@ def do_tag_image(img, gen_thr, char_thr, meta):
         return gr.update(), gr.update(), gr.update(), f"❌ {type(exc).__name__}: {exc}", meta
 
 
-def do_analyze_url(url, meta):
+def do_analyze_url(url, meta, count=True):
     """Danbooru URL -> exact tags from the API (no model involved) + preview.
 
     Returns tags, positive, negative, status, meta, image.
@@ -434,24 +530,24 @@ def do_analyze_url(url, meta):
                     "press **Ctrl+A** then **Ctrl+C**, paste into *Paste Danbooru post data* "
                     "below and press **Read pasted data**.",
                     meta, gr.update())
-        return _apply_booru(res, meta)
+        return _apply_booru(res, meta, count)
     except Exception as exc:
         _log(f"analyze_url: {exc}")
         return gr.update(), gr.update(), gr.update(), f"❌ {type(exc).__name__}: {exc}", meta, gr.update()
 
 
-def do_paste_booru(text, meta):
+def do_paste_booru(text, meta, count=True):
     """Post data copied from the browser (the post's .json page) -> tags + preview."""
     if not (text or "").strip():
         return gr.update(), gr.update(), gr.update(), "⚠️ paste the post data first", meta, gr.update()
     try:
-        return _apply_booru(parse_pasted(text), meta)
+        return _apply_booru(parse_pasted(text), meta, count)
     except Exception as exc:
         _log(f"paste_booru: {exc}")
         return gr.update(), gr.update(), gr.update(), f"❌ {exc}", meta, gr.update()
 
 
-def _apply_booru(res, meta):
+def _apply_booru(res, meta, count=True):
     """BooruResult -> tags, positive, negative, status, meta, image."""
     data = pb.from_booru(res, CFG)
     tags = list(data["tags"])
@@ -460,7 +556,7 @@ def _apply_booru(res, meta):
             for cat, group in (("character", res.character), ("copyright", res.copyright),
                                ("artist", res.artist))
             for t in group}
-    update, positive, meta = _set_base(meta, tags, cats)
+    update, positive, meta = _set_base(meta, tags, cats, count)
     status = (f"✅ **post #{res.post_id}** · {len(tags)} tags · "
               f"rating: **{data['rating_label']}**")
     image = gr.update()
@@ -478,12 +574,15 @@ def _apply_booru(res, meta):
     return update, positive, data["negative"], status, meta, image
 
 
-def do_rebuild(selected):
+def do_rebuild(selected, meta=None):
     """Rebuild the positive prompt from the checked tags."""
-    tags = list(selected or [])
+    meta = _upgrade_meta(meta)
+    tags = _compose(meta, selected) if meta else list(selected or [])
     if not tags:
         return ""
-    return pb.build_positive(tags, CFG)
+    # with characters the tags are composed entry by entry, so the duplicates
+    # that come from two characters sharing a tag must not be removed
+    return pb.build_positive(tags, CFG, dedupe=False if (meta and meta["slots"]) else None)
 
 
 def do_refine(selected, current_pos, natural_language):
@@ -507,7 +606,7 @@ def do_refine(selected, current_pos, natural_language):
         yield current_pos, f"❌ {type(exc).__name__}: {exc}"
 
 
-def do_idea(idea, meta):
+def do_idea(idea, meta, count=True):
     """Idea (any language) -> full tag set."""
     if not (idea or "").strip():
         yield gr.update(), gr.update(), "⚠️ write an idea first", meta
@@ -518,20 +617,20 @@ def do_idea(idea, meta):
         out = ENGINE.idea_to_tags(idea)
         tags = [t for t in _split_tags(out) if not pb.is_unwanted(t)]
         # the prompt is rebuilt from the filtered tags, never the raw answer
-        update, positive, meta = _set_base(meta, tags, {})
+        update, positive, meta = _set_base(meta, tags, {}, count)
         yield update, positive, f"✅ idea expanded into {len(tags)} tags", meta
     except Exception as exc:
         _log(f"idea: {exc}")
         yield gr.update(), gr.update(), f"❌ {type(exc).__name__}: {exc}", meta
 
 
-def do_save_defaults(default_pos, default_neg, selected, current_pos):
+def do_save_defaults(default_pos, default_neg, selected, current_pos, meta=None):
     """Save the default prompts and apply them right away."""
     try:
         CFG.set("output", "quality_prefix", default_pos or "")
         CFG.set("output", "negative_prompt", default_neg or "")
         CFG.save()
-        pos = do_rebuild(selected) or (current_pos or "")
+        pos = do_rebuild(selected, meta) or (current_pos or "")
         return pos, (default_neg or ""), "✅ default prompts saved"
     except Exception as exc:
         _log(f"save_defaults: {exc}")
@@ -541,17 +640,86 @@ def do_save_defaults(default_pos, default_neg, selected, current_pos):
 # ------------------------------------------------ character / artist browser
 
 def _copy_meta(meta) -> dict:
-    meta = meta or _new_meta()
+    meta = _upgrade_meta(meta) or _new_meta()
     return {"base": list(meta["base"]), "cats": dict(meta["cats"]),
-            "added": {k: list(v) for k, v in meta["added"].items()}}
+            "slots": [dict(s, tags=list(s["tags"])) for s in meta["slots"]],
+            "artists": list(meta["artists"]),
+            "auto": {"add": list(meta["auto"]["add"]),
+                     "remove": list(meta["auto"]["remove"])}}
 
 
 def _strip_characters(meta: dict, checked: list[str]) -> list[str]:
     """Checked tags that describe the image's character (browser tags excluded)."""
-    keep = meta["added"][tb.CHARACTERS] + meta["added"][tb.ARTISTS]
+    keep = _browser_tags(meta)
     # one query for all the recognized characters
     rows = BROWSER.lookup_characters(t for t in checked if meta["cats"].get(t) == "character")
     return character_tags(checked, meta["cats"], rows.get, keep=keep)
+
+
+_GENDER_LABEL = {"girl": "female", "boy": "male", "other": "other",
+                 "none": "not a person", None: "?"}
+_GENDER_VALUE = {"auto": None, "female": "girl", "male": "boy"}
+
+
+def _slots_table(meta: dict) -> list[list[str]]:
+    """Rows of the "Characters in the prompt" table."""
+    return [[str(i + 1),
+             s["name"] or ", ".join(s["tags"][:1]),
+             (s["series"] or "").replace("_", " "),
+             _GENDER_LABEL.get(_effective_gender(s), "?"),
+             ", ".join(s["tags"])]
+            for i, s in enumerate(meta["slots"])]
+
+
+def _slot_from_row(mode, rows, index, tags: list[str]) -> dict:
+    """Character entry built from the clicked result (name and series) and the edited tags."""
+    name = series = ""
+    gender = gender_of(tags)          # in case the tags were typed by hand
+    if rows and index is not None and int(index) < len(rows):
+        row = rows[int(index)]
+        name = str(row.get("trigger") or "")
+        series = str(row.get("copyright") or "") if mode == tb.CHARACTERS else ""
+        gender = gender or tb.gender_of_row(row)
+    return _slot(mode, name or (tags[0] if tags else ""), series, tags, gender)
+
+
+def do_slot_click(meta, evt: gr.SelectData):
+    """A character of the list clicked: remember which one to replace or remove."""
+    meta = _upgrade_meta(meta) or _new_meta()
+    index = evt.index[0] if evt and evt.index else None
+    if index is None or int(index) >= len(meta["slots"]):
+        return None, gr.update(), "auto"
+    slot = meta["slots"][int(index)]
+    name = slot["name"]
+    forced = slot.get("force")
+    return (index,
+            f"selected character **#{int(index) + 1}**" + (f" · {name}" if name else ""),
+            "female" if forced == "girl" else "male" if forced == "boy" else "auto")
+
+
+def do_set_gender(value, checked, meta, count, index):
+    """The kind of the character selected in the list set by hand."""
+    meta = _upgrade_meta(meta) or _new_meta()
+    if index is None or int(index) >= len(meta["slots"]):
+        return gr.update(), gr.update(), meta, "⚠️ click a character in the list first", gr.update()
+    meta = _copy_meta(meta)
+    slot = meta["slots"][int(index)]
+    slot["force"] = _GENDER_VALUE.get(value)
+    checked = _sync_count(meta, checked, count)
+    update, positive = _tags_out(meta, checked)
+    kind = _GENDER_LABEL.get(_effective_gender(slot), "?")
+    return (update, positive, meta,
+            f"✅ character **#{int(index) + 1}** is now {kind}", _slots_table(meta))
+
+
+def do_mode_change(mode):
+    """Type switched: characters are a list, the artist is one at a time."""
+    chars = mode == tb.CHARACTERS
+    return (1,
+            gr.update(visible=not chars),   # replace-the-artist checkbox
+            gr.update(visible=chars),       # keep-the-people-count checkbox
+            gr.update(visible=chars),       # characters in the prompt
+            gr.update(visible=chars))       # gender of the selected character
 
 
 def do_browse(mode, query, series, min_count, page):
@@ -600,38 +768,124 @@ def do_browse_retag(mode, rows, with_tags, index):
     return ", ".join(tb.entry_tags(mode, rows[int(index)], with_tags))
 
 
-def do_browse_add(mode, text, checked, meta, replace, strip):
-    """Add a character/artist to the tag list. Returns tags, positive, meta, status."""
+def do_browse_add(mode, text, checked, meta, replace, strip, count, rows, row_index):
+    """Add a character (a new entry in the list) or the artist.
+
+    Returns tags, positive, meta, status, characters table, selected entry.
+    """
     tags = split_tags(text)
     if not tags:
-        return gr.update(), gr.update(), meta, "⚠️ click a row in the results first"
+        return gr.update(), gr.update(), meta, "⚠️ click a row in the results first", gr.update(), None
     meta = _copy_meta(meta)
     checked = list(checked or [])
     dropped: list[str] = []
-    if replace:
-        old = [t for t in meta["added"][mode] if t not in meta["base"]]
-        checked = [t for t in checked if t not in old]
-        meta["added"][mode] = []
-    if strip and mode == tb.CHARACTERS:
-        dropped = _strip_characters(meta, checked)
-        checked = [t for t in checked if t not in dropped]
-    meta["added"][mode] = list(dict.fromkeys(meta["added"][mode] + tags))
-    update, positive = _tags_out(meta, checked + tags)
-    status = f"✅ added {len(tags)} tag(s)"
-    if dropped:
-        status += f" · unchecked {len(dropped)} tag(s) of the image's character"
-    return update, positive, meta, status
+    index = None
+    if mode == tb.ARTISTS:
+        # still one artist at a time: a new one replaces the previous one
+        if replace:
+            old = [t for t in meta["artists"] if t not in meta["base"]]
+            checked = [t for t in checked if t not in old]
+            meta["artists"] = []
+        meta["artists"] = list(dict.fromkeys(meta["artists"] + tags))
+        status = f"✅ added {len(tags)} artist tag(s)"
+    else:
+        slot = _slot_from_row(mode, rows, row_index, tags)
+        same = next((i for i, s in enumerate(meta["slots"])
+                     if s["name"] and tag_key(s["name"]) == tag_key(slot["name"])), None)
+        if same is None:
+            meta["slots"].append(slot)
+            index = len(meta["slots"]) - 1
+            status = f"✅ added character **#{index + 1}**"
+        else:
+            # the same character again: its entry is updated, not duplicated
+            slot["force"] = meta["slots"][same].get("force")
+            meta["slots"][same] = slot
+            index = same
+            status = f"✅ updated character **#{index + 1}**"
+        if slot["name"]:
+            status += f" ({slot['name']})"
+        gender = _effective_gender(slot)
+        if gender is None:
+            status += " · gender unknown: the count follows the image (set it in *Gender*)"
+        else:
+            status += f" · {_GENDER_LABEL.get(gender, '?')}"
+        if strip:
+            dropped = _strip_characters(meta, checked)
+            checked = [t for t in checked if t not in dropped]
+        checked += tags
+        if dropped:
+            status += f" · unchecked {len(dropped)} tag(s) of the image's character"
+        if not count and len(meta["slots"]) >= 2:
+            status += " · the people count is unchanged (the box above is off)"
+    checked = _sync_count(meta, checked, count)
+    if meta["auto"]["add"]:
+        status += " · count: " + ", ".join(meta["auto"]["add"])
+    update, positive = _tags_out(meta, checked)
+    return update, positive, meta, status, _slots_table(meta), index
 
 
-def do_browse_remove(mode, checked, meta):
-    """Remove the character (or artist) added from the browser."""
+def do_browse_replace(mode, text, checked, meta, count, index):
+    """Give the character selected in the list another set of tags."""
+    meta = _upgrade_meta(meta) or _new_meta()
+    if mode != tb.CHARACTERS or index is None or int(index) >= len(meta["slots"]):
+        return (gr.update(), gr.update(), meta,
+                "⚠️ click a character in the list below first", gr.update(), index)
+    tags = split_tags(text)
+    if not tags:
+        return gr.update(), gr.update(), meta, "⚠️ no tags to use", gr.update(), index
     meta = _copy_meta(meta)
-    old = [t for t in meta["added"][mode] if t not in meta["base"]]
-    if not meta["added"][mode]:
-        return gr.update(), gr.update(), meta, f"nothing added from {mode.lower()}"
-    meta["added"][mode] = []
-    update, positive = _tags_out(meta, [t for t in (checked or []) if t not in old])
-    return update, positive, meta, f"✅ removed the {mode[:-1].lower()} added from the browser"
+    i = int(index)
+    meta["slots"][i]["tags"] = tags
+    checked = _sync_count(meta, list(checked or []) + tags, count)
+    update, positive = _tags_out(meta, checked)
+    name = meta["slots"][i]["name"]
+    return (update, positive, meta,
+            f"✅ character **#{i + 1}** replaced" + (f" ({name})" if name else ""),
+            _slots_table(meta), i)
+
+
+def do_browse_remove(mode, checked, meta, count, index):
+    """Remove the character selected in the list (or the last one), or the artist."""
+    meta = _upgrade_meta(meta) or _new_meta()
+    if mode == tb.ARTISTS:
+        if not meta["artists"]:
+            return gr.update(), gr.update(), meta, "nothing added from artists", gr.update(), index
+        meta = _copy_meta(meta)
+        meta["artists"] = []
+        what = "the artist added from the browser"
+    else:
+        if not meta["slots"]:
+            return gr.update(), gr.update(), meta, "no character in the list", gr.update(), index
+        meta = _copy_meta(meta)
+        i = int(index) if index is not None and int(index) < len(meta["slots"]) \
+            else len(meta["slots"]) - 1
+        name = meta["slots"].pop(i)["name"]
+        what = f"character **#{i + 1}**" + (f" ({name})" if name else "")
+    checked = _sync_count(meta, checked, count)
+    update, positive = _tags_out(meta, checked)
+    return update, positive, meta, f"✅ removed {what}", _slots_table(meta), None
+
+
+def do_browse_clear(mode, checked, meta, count):
+    """Remove every character of the list (or the artist)."""
+    meta = _copy_meta(meta)
+    if mode == tb.ARTISTS:
+        meta["artists"] = []
+        what = "the artist"
+    else:
+        meta["slots"] = []
+        what = "every character"
+    checked = _sync_count(meta, checked, count)
+    update, positive = _tags_out(meta, checked)
+    return update, positive, meta, f"✅ removed {what}", _slots_table(meta), None
+
+
+def do_toggle_count(enabled, checked, meta):
+    """'Keep the people count right' switched: uncheck or give back solo/1girl."""
+    meta = _copy_meta(meta)
+    checked = _sync_count(meta, checked, enabled)
+    update, positive = _tags_out(meta, checked)
+    return update, positive, meta
 
 
 def _uncheck(meta, checked: list[str], dropped: list[str], what: str):
@@ -645,17 +899,17 @@ def _uncheck(meta, checked: list[str], dropped: list[str], what: str):
 
 def do_strip_character(checked, meta):
     """Uncheck the image's character tags (name, series, hair, eyes…)."""
-    meta = meta or _new_meta()
+    meta = _upgrade_meta(meta) or _new_meta()
     checked = list(checked or [])
     return _uncheck(meta, checked, _strip_characters(meta, checked), "character")
 
 
 def do_strip_clothing(checked, meta):
     """Uncheck the clothing and accessories (browser tags excluded)."""
-    meta = meta or _new_meta()
+    meta = _upgrade_meta(meta) or _new_meta()
     checked = list(checked or [])
-    keep = meta["added"][tb.CHARACTERS] + meta["added"][tb.ARTISTS]
-    return _uncheck(meta, checked, clothing_tags(checked, meta["cats"], keep=keep), "clothing")
+    return _uncheck(meta, checked, clothing_tags(checked, meta["cats"], keep=_browser_tags(meta)),
+                    "clothing")
 
 
 def do_download_data(data_dir):
@@ -844,8 +1098,9 @@ class AnimaPromptStudio(scripts.Script):
                 return []
 
             gr.Markdown(
-                "Image or Danbooru link → tags → prompt. The tagger and the character/artist "
-                "search run locally; the language model is only used by *Refine* and *Expand idea*."
+                f"Image or Danbooru link → tags → prompt. The tagger and the character/artist "
+                f"search run locally; the language model is only used by *Refine* and *Expand "
+                f"idea*.  ·  v{EXT_VERSION}"
             )
 
             # --- row 1: image on the left, URL + status on the right -------
@@ -897,8 +1152,10 @@ class AnimaPromptStudio(scripts.Script):
             with gr.Accordion("Characters & artists (offline)", open=False):
                 gr.Markdown(
                     "Search Danbooru characters and artists in the local database (no "
-                    "internet), click a row, then *Add to tags*. The tags go into the list "
-                    "above and into the Positive prompt."
+                    "internet), click a row, then *Add to tags*. Each character is added as "
+                    "its own entry, so the same scene can hold several: they are listed "
+                    "under *Characters in the prompt*. The tags go into the list above and "
+                    "into the Positive prompt."
                 )
                 with gr.Row():
                     br_mode = gr.Radio([tb.CHARACTERS, tb.ARTISTS], value=tb.CHARACTERS,
@@ -931,14 +1188,34 @@ class AnimaPromptStudio(scripts.Script):
                         br_text = gr.Textbox(label="Tags to add (editable)", lines=2)
                         with gr.Row():
                             br_replace = gr.Checkbox(
-                                value=True, label="Replace the previous character/artist")
+                                value=True, visible=False, label="Replace the previous artist")
                             br_strip = gr.Checkbox(
                                 value=True,
                                 label="Remove the image's character tags when adding a character")
+                        br_count = gr.Checkbox(
+                            value=True,
+                            label="Keep the people count right: 2 characters also uncheck "
+                                  "solo/1girl and add 2girls, multiple girls")
                         with gr.Row():
                             btn_br_add = gr.Button("Add to tags", variant="primary")
-                            btn_br_remove = gr.Button("Remove from tags", variant="stop")
+                            btn_br_replace = gr.Button("Replace selected")
+                            btn_br_remove = gr.Button("Remove selected", variant="stop")
+                            btn_br_clear = gr.Button("Clear all")
                             btn_br_rebuild = gr.Button("Rebuild database from CSV")
+                br_slots = gr.Dataframe(
+                    headers=["#", "Character", "Series", "Gender", "Tags"],
+                    datatype=["str", "str", "str", "str", "str"],
+                    interactive=False, wrap=True, height=180,
+                    elem_id=f"anima_slots_{tab}",
+                    label="Characters in the prompt — click a row to select it, then "
+                          "Replace selected / Remove selected",
+                )
+                br_slot_sel = gr.State(None)
+                br_slot_gender = gr.Radio(
+                    ["auto", "female", "male"], value="auto",
+                    label="Gender of the selected character (auto = from its tags)",
+                    visible=True,
+                )
 
             with gr.Row():
                 pos_box = gr.Textbox(
@@ -1010,19 +1287,20 @@ class AnimaPromptStudio(scripts.Script):
             # ------------------------------------------------------- events
             tag_outputs = [tag_box, pos_box, neg_box, status_md, tags_meta]
 
-            btn_tag.click(do_tag_image, inputs=[img_in, gen_sl, char_sl, tags_meta],
+            btn_tag.click(do_tag_image, inputs=[img_in, gen_sl, char_sl, tags_meta, br_count],
                           outputs=tag_outputs)
-            btn_url.click(do_analyze_url, inputs=[url_in, tags_meta], outputs=tag_outputs + [img_in])
-            btn_paste.click(do_paste_booru, inputs=[paste_in, tags_meta],
+            btn_url.click(do_analyze_url, inputs=[url_in, tags_meta, br_count],
+                          outputs=tag_outputs + [img_in])
+            btn_paste.click(do_paste_booru, inputs=[paste_in, tags_meta, br_count],
                             outputs=tag_outputs + [img_in])
-            tag_box.change(do_rebuild, inputs=[tag_box], outputs=[pos_box])
+            tag_box.change(do_rebuild, inputs=[tag_box, tags_meta], outputs=[pos_box])
             btn_refine.click(do_refine, inputs=[tag_box, pos_box, nl_check],
                              outputs=[pos_box, status_md])
             btn_strip.click(do_strip_character, inputs=[tag_box, tags_meta],
                             outputs=[tag_box, pos_box, status_md])
             btn_strip_clothes.click(do_strip_clothing, inputs=[tag_box, tags_meta],
                                     outputs=[tag_box, pos_box, status_md])
-            btn_idea.click(do_idea, inputs=[idea_in, tags_meta],
+            btn_idea.click(do_idea, inputs=[idea_in, tags_meta, br_count],
                            outputs=[tag_box, pos_box, status_md, tags_meta])
 
             br_inputs = [br_mode, br_query, br_series, br_min, br_page]
@@ -1031,21 +1309,39 @@ class AnimaPromptStudio(scripts.Script):
             btn_br_search.click(do_browse, br_inputs, br_outputs, js=js_top)
             br_query.submit(do_browse, br_inputs, br_outputs, js=js_top)
             br_series.submit(do_browse, br_inputs, br_outputs, js=js_top)
-            br_mode.change(lambda: 1, None, br_page).then(do_browse, br_inputs, br_outputs,
-                                                          js=js_top)
+            br_mode.change(do_mode_change, br_mode,
+                           [br_page, br_replace, br_count, br_slots, br_slot_gender]).then(
+                do_browse, br_inputs, br_outputs, js=js_top)
             br_results.select(do_browse_click, [br_mode, br_rows, br_with_tags],
                               [br_thumb, br_info, br_text, br_sel])
             br_with_tags.change(do_browse_retag, [br_mode, br_rows, br_with_tags, br_sel],
                                 [br_text])
-            btn_br_add.click(do_browse_add,
-                             [br_mode, br_text, tag_box, tags_meta, br_replace, br_strip],
-                             [tag_box, pos_box, tags_meta, br_status])
-            btn_br_remove.click(do_browse_remove, [br_mode, tag_box, tags_meta],
-                                [tag_box, pos_box, tags_meta, br_status])
+            # the characters of the prompt: a list, with one entry per character
+            slot_outputs = [tag_box, pos_box, tags_meta, br_status, br_slots, br_slot_sel]
+            br_slots.select(do_slot_click, [tags_meta],
+                            [br_slot_sel, br_status, br_slot_gender])
+            br_slot_gender.change(do_set_gender,
+                                  [br_slot_gender, tag_box, tags_meta, br_count, br_slot_sel],
+                                  [tag_box, pos_box, tags_meta, br_status, br_slots])
+            btn_br_add.click(
+                do_browse_add,
+                [br_mode, br_text, tag_box, tags_meta, br_replace, br_strip, br_count,
+                 br_rows, br_sel],
+                slot_outputs)
+            btn_br_replace.click(
+                do_browse_replace,
+                [br_mode, br_text, tag_box, tags_meta, br_count, br_slot_sel], slot_outputs)
+            btn_br_remove.click(
+                do_browse_remove,
+                [br_mode, tag_box, tags_meta, br_count, br_slot_sel], slot_outputs)
+            btn_br_clear.click(do_browse_clear,
+                               [br_mode, tag_box, tags_meta, br_count], slot_outputs)
+            br_count.change(do_toggle_count, [br_count, tag_box, tags_meta],
+                            [tag_box, pos_box, tags_meta])
             btn_br_rebuild.click(lambda: BROWSER.build_db(), None, br_status)
             btn_save_defaults.click(
                 do_save_defaults,
-                inputs=[default_pos, default_neg, tag_box, pos_box],
+                inputs=[default_pos, default_neg, tag_box, pos_box, tags_meta],
                 outputs=[pos_box, neg_box, status_md],
             )
 

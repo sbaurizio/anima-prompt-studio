@@ -16,12 +16,21 @@ by their last word (dress, boots, earrings...).
 from __future__ import annotations
 
 import re
+from collections import Counter
 from typing import Callable, Iterable
 
 IDENTITY_CATEGORIES = {"character", "copyright"}
 
 # never removed: they count people, they don't describe a character
 _COUNT = re.compile(r"^(\d\+?(girl|boy|other)s?|solo|solo focus|multiple (girls|boys|others))$")
+# the same tags, parsed into (number, kind) so `people_count` can update them
+_COUNT_PARTS = re.compile(
+    r"^(?:(\d+)\+?(girl|boy|other)s?|solo|solo focus|multiple (girls|boys|others))$")
+
+# the kinds a character can be, and how they are written in the count tags
+GENDERS = {"girl": "girls", "boy": "boys", "other": "others"}
+NOT_A_PERSON = "none"
+_SOLO = {"solo", "solo focus"}
 
 _COLOR = (r"(?:(?:light|dark|pale|deep)[ -])?"
           r"(?:aqua|black|blonde|blue|brown|green|grey|gray|orange|pink|purple|red|"
@@ -90,6 +99,104 @@ def is_clothing(tag: str) -> bool:
 def key(tag: str) -> str:
     """Compare tags ignoring case, underscores and escaped parentheses."""
     return (tag or "").replace(r"\(", "(").replace(r"\)", ")").replace("_", " ").strip().lower()
+
+
+def is_count_tag(tag: str) -> bool:
+    """True for the tags that count the people ("1girl", "solo", "multiple boys"…).
+
+    They describe the whole picture, not how one character looks, so they are
+    not added together with a character's appearance.
+    """
+    return _COUNT_PARTS.match(key(tag)) is not None
+
+
+def gender_of(tags: Iterable[str]) -> str | None:
+    """The kind of a character from its own tags: "1girl" -> "girl".
+
+    The database lists the tags of the character's solo posts, which start with
+    "1girl", "1boy", "1other" or "no humans". None when they say nothing.
+    """
+    for t in tags:
+        k = key(t)
+        if k == "no humans":
+            return NOT_A_PERSON
+        match = _COUNT_PARTS.match(k)
+        if match and match.group(1) == "1" and match.group(2):
+            return match.group(2)
+    return None
+
+
+def _is_single(k: str) -> bool:
+    """One person: "1girl", "1boy", "1other"."""
+    match = _COUNT_PARTS.match(k)
+    return bool(match and match.group(1) == "1" and match.group(2))
+
+
+def _gender_hint(tags: Iterable[str]) -> str:
+    """The kind the count tags of an image suggest (female when they say nothing)."""
+    kinds: set[str] = set()
+    for t in tags:
+        match = _COUNT_PARTS.match(key(t))
+        if not match:
+            continue
+        if match.group(2):
+            kinds.add(match.group(2))
+        elif match.group(3):
+            kinds.add(match.group(3)[:-1])  # "girls" -> "girl"
+    return next((g for g in ("girl", "boy", "other") if g in kinds), "girl")
+
+
+def people_count(tags: Iterable[str], genders: Iterable[str | None]) -> tuple[list[str], list[str]]:
+    """Count tags for the characters added: (tags to uncheck, tags to check).
+
+    `genders` has one entry per character: "girl", "boy", "other", "none" for a
+    character that is not a person, or None when it is not known. Two girls get
+    "2girls", a girl and a boy "1girl, 1boy", three characters also "group".
+    "solo" is dropped from two characters up.
+    """
+    tags = list(tags)
+    people = [g for g in genders if g != NOT_A_PERSON]
+    n = len(people)
+    if n == 0:
+        return [], []
+
+    known = [g for g in people if g]
+    if known:
+        counts = Counter(known)
+        missing = n - len(known)
+        if missing:
+            # the unknown ones follow the kind most characters have
+            counts[counts.most_common(1)[0][0]] += missing
+    else:
+        counts = Counter({_gender_hint(tags): n})
+
+    if n == 1:
+        if not known:
+            return [], []
+        # the list is the whole picture: only rewrite a "one person" count,
+        # never the count of an image that has more people than the list
+        if any(is_count_tag(t) and not _is_single(key(t)) and key(t) not in _SOLO
+               for t in tags):
+            return [], []
+        wanted = f"1{next(iter(counts))}"
+        add = [] if any(key(t) == key(wanted) for t in tags) else [wanted]
+    else:
+        add = []
+        for kind in ("girl", "boy", "other"):
+            how_many = counts.get(kind, 0)
+            if not how_many:
+                continue
+            add.append(f"{how_many}{GENDERS[kind]}" if how_many > 1 else f"1{kind}")
+            if how_many > 1:
+                add.append(f"multiple {GENDERS[kind]}")
+        if n >= 3:
+            add.append("group")   # Danbooru's tag for three characters and more
+
+    add_keys = {key(a) for a in add}
+    remove = [t for t in tags
+              if (key(t) in _SOLO and n >= 2)
+              or (is_count_tag(t) and key(t) not in _SOLO and key(t) not in add_keys)]
+    return remove, add
 
 
 def character_tags(

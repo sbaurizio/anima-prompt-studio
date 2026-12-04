@@ -76,12 +76,17 @@ def split_tags(text: str) -> list[str]:
     return [p.strip() for p in parts if p.strip()]
 
 
+def ci_key(tag: str) -> str:
+    """Comparison key of a tag: ignores case, spaces, underscores, parentheses, dashes."""
+    return re.sub(r"[\\_\s()\-]+", "", (tag or "").lower())
+
+
 def dedupe_ci(tags: Iterable[str]) -> list[str]:
     """Drop duplicates ignoring case, spaces, underscores and parentheses."""
     seen: set[str] = set()
     out: list[str] = []
     for t in tags:
-        key = re.sub(r"[\\_\s()\-]+", "", t.lower())
+        key = ci_key(t)
         if key and key not in seen:
             seen.add(key)
             out.append(t)
