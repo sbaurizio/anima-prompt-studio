@@ -76,6 +76,8 @@ DEFAULTS: dict[str, Any] = {
     },
     "output": {
         "quality_prefix": "",
+        # a prefix tag deleted from the Positive prompt by hand stays deleted
+        "prefix_removable": True,
         "negative_prompt": "low quality, worst quality, watermark, score_1, score_2, score_3",
         "underscores": False,
         "escape_parens": True,

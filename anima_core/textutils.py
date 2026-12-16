@@ -15,6 +15,11 @@ KAOMOJI = [
     "3_3", "6_9", ">_o", "@_@", "^_^", "o_o", "u_u", "x_x", "|_|", "||_||",
 ]
 
+# WebUI prompt syntax: emphasis "(tag:1.2)", de-emphasis "[tag]", LoRAs and
+# embeddings "<lora:name:1>". No Danbooru tag is written this way (the
+# kaomoji that look like it are checked first).
+PROMPT_SYNTAX = re.compile(r"^(?:\(.*\)|\[.*\]|<.*>)$", re.S)
+
 
 def normalize_tag(
     tag: str,
@@ -29,6 +34,10 @@ def normalize_tag(
     if not t:
         return ""
     if t in KAOMOJI:
+        return t
+    if PROMPT_SYNTAX.match(t):
+        # typed by hand: "(smile:1.2)", "[rain]", "<lora:my_lora:0.8>" keep
+        # their meaning only when left exactly as written
         return t
 
     if underscores:

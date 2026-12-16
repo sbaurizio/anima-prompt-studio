@@ -355,12 +355,15 @@ def _split_tags(text: str) -> list[str]:
 #   base    - tags from the image, the Danbooru post or the idea (with categories)
 #   slots   - characters added from the browser, one entry per character
 #   artists - the artist added from the browser (still one at a time)
-# Tagging a new image replaces `base` but keeps the characters and the artist.
+#   manual  - tags typed by hand in the Positive prompt
+#   prefix_off - tags of the default prefix deleted from the prompt by hand
+# Tagging a new image replaces `base` but keeps the characters, the artist and
+# the typed tags.
 # "auto" holds the count tags ("2girls"…) that follow the number of characters.
 
 def _new_meta() -> dict:
-    return {"base": [], "cats": {}, "slots": [], "artists": [],
-            "auto": {"add": [], "remove": []}}
+    return {"base": [], "cats": {}, "slots": [], "artists": [], "manual": [],
+            "prefix_off": [], "auto": {"add": [], "remove": []}}
 
 
 def _slot(mode: str, name: str, series: str, tags: list[str], gender: str | None = None) -> dict:
@@ -371,8 +374,10 @@ def _slot(mode: str, name: str, series: str, tags: list[str], gender: str | None
 
 def _upgrade_meta(meta) -> dict | None:
     """Accept the old shape too: one flat list per type, no character entries."""
-    if not isinstance(meta, dict) or "slots" in meta:
+    if not isinstance(meta, dict):
         return meta
+    if "slots" in meta:
+        return meta if "prefix_off" in meta else dict({"manual": []}, **meta, prefix_off=[])
     out = _new_meta()
     out["base"] = list(meta.get("base") or [])
     out["cats"] = dict(meta.get("cats") or {})
@@ -396,9 +401,15 @@ def _browser_tags(meta: dict) -> list[str]:
     return _slot_tags(meta) + list(meta["artists"])
 
 
+def _kept_tags(meta: dict) -> list[str]:
+    """Tags the Remove buttons never uncheck: added from the browser or typed by hand."""
+    return _browser_tags(meta) + list(meta["manual"])
+
+
 def _choices(meta: dict) -> list[str]:
     """Every tag the checkbox list can show (one entry per tag, as Gradio needs)."""
-    return list(dict.fromkeys(meta["auto"]["add"] + _browser_tags(meta) + meta["base"]))
+    return list(dict.fromkeys(meta["auto"]["add"] + _browser_tags(meta) + meta["base"]
+                              + meta["manual"]))
 
 
 def _compose(meta: dict, checked) -> list[str]:
@@ -418,7 +429,7 @@ def _compose(meta: dict, checked) -> list[str]:
     out.extend(t for t in meta["artists"] if tag_key(t) in chosen)
     seen = {tag_key(t) for t in out}
     picked = set(checked)
-    for t in meta["base"]:
+    for t in meta["base"] + meta["manual"]:
         if t in picked and tag_key(t) not in seen:
             out.append(t)
             seen.add(tag_key(t))
@@ -463,6 +474,9 @@ def _set_base(meta, tags: list[str], cats: dict[str, str], count=True) -> tuple:
     """New tags from the image/post/idea; browser tags stay. Returns (tags update, positive, meta)."""
     meta = _copy_meta(meta)
     meta.update(base=list(tags), cats=dict(cats))
+    # a typed tag that the new image has too is shown once, as the image's
+    found = {tag_key(t) for t in tags}
+    meta["manual"] = [t for t in meta["manual"] if tag_key(t) not in found]
     checked = _sync_count(meta, _choices(meta), count)
     update, positive = _tags_out(meta, checked)
     return update, positive, meta
@@ -582,10 +596,11 @@ def do_rebuild(selected, meta=None):
         return ""
     # with characters the tags are composed entry by entry, so the duplicates
     # that come from two characters sharing a tag must not be removed
-    return pb.build_positive(tags, CFG, dedupe=False if (meta and meta["slots"]) else None)
+    return pb.build_positive(tags, CFG, dedupe=False if (meta and meta["slots"]) else None,
+                             drop_prefix=meta["prefix_off"] if meta else ())
 
 
-def do_refine(selected, current_pos, natural_language):
+def do_refine(selected, current_pos, natural_language, meta=None):
     """LLM: clean up the tags, or turn them into natural language."""
     text = ", ".join(selected or []) or (current_pos or "")
     if not text.strip():
@@ -598,7 +613,9 @@ def do_refine(selected, current_pos, natural_language):
             out, done = ENGINE.to_natural_language(text), "✅ converted to natural language"
         else:
             # same normalization and default prefix as tags built locally
-            out = pb.build_positive(split_tags(ENGINE.refine_tags(text)), CFG)
+            meta = _upgrade_meta(meta)
+            out = pb.build_positive(split_tags(ENGINE.refine_tags(text)), CFG,
+                                    drop_prefix=meta["prefix_off"] if meta else ())
             done = "✅ refined"
         yield out, done
     except Exception as exc:
@@ -624,17 +641,33 @@ def do_idea(idea, meta, count=True):
         yield gr.update(), gr.update(), f"❌ {type(exc).__name__}: {exc}", meta
 
 
+def do_prefix_removable(enabled, checked, meta):
+    """Option switched: remember it; switched off, the whole prefix comes back."""
+    try:
+        CFG.set("output", "prefix_removable", bool(enabled))
+        CFG.save()
+    except Exception as exc:
+        _log(f"prefix_removable: {exc}")
+    meta = _copy_meta(meta)
+    if enabled or not meta["prefix_off"]:
+        return gr.update(), meta
+    meta["prefix_off"] = []
+    return do_rebuild(checked, meta), meta
+
+
 def do_save_defaults(default_pos, default_neg, selected, current_pos, meta=None):
-    """Save the default prompts and apply them right away."""
+    """Save the default prompts and apply them right away (the whole new prefix)."""
     try:
         CFG.set("output", "quality_prefix", default_pos or "")
         CFG.set("output", "negative_prompt", default_neg or "")
         CFG.save()
+        meta = _copy_meta(meta)
+        meta["prefix_off"] = []
         pos = do_rebuild(selected, meta) or (current_pos or "")
-        return pos, (default_neg or ""), "✅ default prompts saved"
+        return pos, (default_neg or ""), "✅ default prompts saved", meta
     except Exception as exc:
         _log(f"save_defaults: {exc}")
-        return current_pos, default_neg, f"❌ {type(exc).__name__}: {exc}"
+        return current_pos, default_neg, f"❌ {type(exc).__name__}: {exc}", meta
 
 
 # ------------------------------------------------ character / artist browser
@@ -643,14 +676,15 @@ def _copy_meta(meta) -> dict:
     meta = _upgrade_meta(meta) or _new_meta()
     return {"base": list(meta["base"]), "cats": dict(meta["cats"]),
             "slots": [dict(s, tags=list(s["tags"])) for s in meta["slots"]],
-            "artists": list(meta["artists"]),
+            "artists": list(meta["artists"]), "manual": list(meta["manual"]),
+            "prefix_off": list(meta["prefix_off"]),
             "auto": {"add": list(meta["auto"]["add"]),
                      "remove": list(meta["auto"]["remove"])}}
 
 
 def _strip_characters(meta: dict, checked: list[str]) -> list[str]:
-    """Checked tags that describe the image's character (browser tags excluded)."""
-    keep = _browser_tags(meta)
+    """Checked tags that describe the image's character (browser and typed tags excluded)."""
+    keep = _kept_tags(meta)
     # one query for all the recognized characters
     rows = BROWSER.lookup_characters(t for t in checked if meta["cats"].get(t) == "character")
     return character_tags(checked, meta["cats"], rows.get, keep=keep)
@@ -905,11 +939,111 @@ def do_strip_character(checked, meta):
 
 
 def do_strip_clothing(checked, meta):
-    """Uncheck the clothing and accessories (browser tags excluded)."""
+    """Uncheck the clothing and accessories (browser and typed tags excluded)."""
     meta = _upgrade_meta(meta) or _new_meta()
     checked = list(checked or [])
-    return _uncheck(meta, checked, clothing_tags(checked, meta["cats"], keep=_browser_tags(meta)),
+    return _uncheck(meta, checked, clothing_tags(checked, meta["cats"], keep=_kept_tags(meta)),
                     "clothing")
+
+
+def do_select_all(meta):
+    """Check every tag of the list, except the count tags the people count turned off."""
+    meta = _upgrade_meta(meta) or _new_meta()
+    held = [t for t in meta["auto"]["remove"] if t in _choices(meta)]
+    checked = [t for t in _choices(meta) if t not in held]
+    update, positive = _tags_out(meta, checked)
+    status = f"✅ checked all {len(checked)} tags"
+    if held:
+        status += (f" · {', '.join(held)} left unchecked: they contradict the characters "
+                   "added (check them by hand if you want them)")
+    return update, positive, status
+
+
+def do_select_none(meta):
+    """Uncheck every tag of the list."""
+    meta = _upgrade_meta(meta) or _new_meta()
+    update, positive = _tags_out(meta, [])
+    return update, positive, "✅ unchecked every tag"
+
+
+def _code(tags: list[str]) -> str:
+    """Tags for the status line: as code, so "<lora:…>" is not read as HTML."""
+    return ", ".join(f"`{t}`" for t in tags)
+
+
+def do_typed_prompt(text, checked, meta, edited, prefix_removable=False):
+    """The Positive prompt edited by hand: bring the tag list in step with it.
+
+    Runs when the box loses focus, and only after typing in it, so text written
+    there by Refine or by the checkboxes is never read back. Compared with the
+    prompt the checked tags give:
+      * a tag typed in is checked (if it is already in the list) or added at the
+        end of the list as a typed tag, which can be unchecked like any other;
+      * a tag deleted from the text is unchecked; a typed tag deleted from the
+        text leaves the list;
+      * with `prefix_removable`, a tag of the default prefix deleted from the
+        text stays out of the prompt (typing it again brings it back).
+    Returns tags, positive, meta, status, edited flag.
+    """
+    if not edited:
+        return gr.update(), gr.update(), meta, gr.update(), False
+    meta = _copy_meta(meta)
+    checked = list(checked or [])
+    # line breaks separate tags as commas do
+    typed: dict[str, str] = {}
+    for chunk in split_tags((text or "").replace("\n", ",")):
+        if tag_key(chunk):
+            typed.setdefault(tag_key(chunk), chunk)
+    shown = {tag_key(t) for t in split_tags(do_rebuild(checked, meta))}
+    prefix_tags = split_tags(str(CFG.get("output", "quality_prefix", default="") or ""))
+    prefix = {tag_key(t) for t in prefix_tags}
+    off = {tag_key(t) for t in meta["prefix_off"]}
+    prefix_dropped: list[str] = []
+    prefix_back: list[str] = []
+    if prefix_removable:
+        for t in prefix_tags:
+            k = tag_key(t)
+            if k in shown and k not in typed and k not in off:
+                prefix_dropped.append(t)
+                off.add(k)
+            elif k in typed and k in off:
+                prefix_back.append(t)
+                off.discard(k)
+        meta["prefix_off"] = [t for t in prefix_tags if tag_key(t) in off]
+
+    gone = shown - typed.keys()
+    unchecked = [t for t in checked if tag_key(t) in gone]
+    checked = [t for t in checked if tag_key(t) not in gone]
+    meta["manual"] = [t for t in meta["manual"] if tag_key(t) not in gone]
+
+    listed: dict[str, str] = {}
+    for t in _choices(meta):
+        listed.setdefault(tag_key(t), t)
+    added: list[str] = []
+    for k, chunk in typed.items():
+        if k in shown or k in prefix:
+            continue
+        tag = listed.get(k)
+        if tag is None:
+            tag = chunk
+            meta["manual"].append(tag)
+        if tag not in checked:
+            checked.append(tag)
+            added.append(tag)
+
+    update, positive = _tags_out(meta, checked)
+    parts = []
+    if added:
+        parts.append(f"added {len(added)} typed tag(s) to the list: "
+                     + _code(added[:12]) + (" …" if len(added) > 12 else ""))
+    if unchecked:
+        parts.append(f"unchecked {len(unchecked)} tag(s) deleted from the prompt")
+    if prefix_dropped:
+        parts.append("removed from the prefix: " + _code(prefix_dropped))
+    if prefix_back:
+        parts.append("back in the prefix: " + _code(prefix_back))
+    status = ("✅ " + " · ".join(parts)) if parts else gr.update()
+    return update, positive, meta, status, False
 
 
 def do_download_data(data_dir):
@@ -1133,7 +1267,8 @@ class AnimaPromptStudio(scripts.Script):
 
             # --- row 2: tags, full width ------------------------------------
             tag_box = gr.CheckboxGroup(
-                label="Tags — uncheck the ones you don't want",
+                label="Tags — uncheck the ones you don't want; tags typed in the Positive "
+                      "prompt are added here",
                 choices=[], value=[],
                 elem_id=f"anima_tags_{tab}",
             )
@@ -1147,6 +1282,8 @@ class AnimaPromptStudio(scripts.Script):
                                        scale=1, min_width=200)
                 btn_strip = gr.Button("Remove character tags", scale=1, min_width=200)
                 btn_strip_clothes = gr.Button("Remove clothing", scale=1, min_width=160)
+                btn_select_all = gr.Button("Select all", scale=1, min_width=120)
+                btn_select_none = gr.Button("Deselect all", scale=1, min_width=120)
 
             # --- characters & artists from the local database ---------------
             with gr.Accordion("Characters & artists (offline)", open=False):
@@ -1220,12 +1357,19 @@ class AnimaPromptStudio(scripts.Script):
             with gr.Row():
                 pos_box = gr.Textbox(
                     label="Positive prompt", lines=4,
-                    placeholder="Filled from the tags, or write your own",
+                    placeholder="Filled from the tags, or write your own: what you type "
+                                "joins the tag list above when you leave this box",
                 )
+                pos_edited = gr.State(False)
                 neg_box = gr.Textbox(
                     label="Negative prompt", lines=4,
                     value=str(CFG.get("output", "negative_prompt", default="")),
                 )
+            prefix_removable = gr.Checkbox(
+                value=bool(CFG.get("output", "prefix_removable", default=True)),
+                label="Prefix tags deleted from the Positive prompt stay deleted (e.g. to "
+                      "swap LoRAs; untick to bring the whole prefix back)",
+            )
 
             with gr.Row():
                 btn_send_pos = gr.Button("Send positive to Forge", variant="primary")
@@ -1294,12 +1438,26 @@ class AnimaPromptStudio(scripts.Script):
             btn_paste.click(do_paste_booru, inputs=[paste_in, tags_meta, br_count],
                             outputs=tag_outputs + [img_in])
             tag_box.change(do_rebuild, inputs=[tag_box, tags_meta], outputs=[pos_box])
-            btn_refine.click(do_refine, inputs=[tag_box, pos_box, nl_check],
+            prefix_removable.change(do_prefix_removable,
+                                    inputs=[prefix_removable, tag_box, tags_meta],
+                                    outputs=[pos_box, tags_meta])
+            btn_refine.click(do_refine, inputs=[tag_box, pos_box, nl_check, tags_meta],
                              outputs=[pos_box, status_md])
             btn_strip.click(do_strip_character, inputs=[tag_box, tags_meta],
                             outputs=[tag_box, pos_box, status_md])
             btn_strip_clothes.click(do_strip_clothing, inputs=[tag_box, tags_meta],
                                     outputs=[tag_box, pos_box, status_md])
+            btn_select_all.click(do_select_all, inputs=[tags_meta],
+                                 outputs=[tag_box, pos_box, status_md])
+            btn_select_none.click(do_select_none, inputs=[tags_meta],
+                                  outputs=[tag_box, pos_box, status_md])
+            # typing marks the prompt as edited; leaving the box adds the typed tags
+            pos_box.input(lambda: True, None, [pos_edited], queue=False,
+                          show_progress="hidden", trigger_mode="once")
+            pos_box.blur(do_typed_prompt,
+                         inputs=[pos_box, tag_box, tags_meta, pos_edited, prefix_removable],
+                         outputs=[tag_box, pos_box, tags_meta, status_md, pos_edited],
+                         show_progress="hidden")
             btn_idea.click(do_idea, inputs=[idea_in, tags_meta, br_count],
                            outputs=[tag_box, pos_box, status_md, tags_meta])
 
@@ -1342,7 +1500,7 @@ class AnimaPromptStudio(scripts.Script):
             btn_save_defaults.click(
                 do_save_defaults,
                 inputs=[default_pos, default_neg, tag_box, pos_box, tags_meta],
-                outputs=[pos_box, neg_box, status_md],
+                outputs=[pos_box, neg_box, status_md, tags_meta],
             )
 
             btn_srv_state.click(do_server_status, outputs=[srv_md])

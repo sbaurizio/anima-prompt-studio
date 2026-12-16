@@ -57,7 +57,14 @@ plain Danbooru tags, so it works with any tag-based model.
 
 ### Clean, controllable prompts
 - **Pick the tags you want** — every tag is a checkbox; uncheck one and the
-  prompt rebuilds itself.
+  prompt rebuilds itself. **Select all** / **Deselect all** check or uncheck
+  the whole list at once.
+- **Type your own tags** — write tags in the *Positive prompt* box: when you
+  leave the box they join the tag list as checkboxes you can uncheck like the
+  others. Deleting a tag from the text unchecks it, and deleting a tag of the
+  default prefix (e.g. a LoRA) leaves it out until you bring it back, so LoRAs
+  can be swapped without editing the defaults. Emphasis `(tag:1.2)`, `[tag]`
+  and LoRAs `<lora:name:1>` are kept exactly as written.
 - **No unwanted text in the picture** — tags that would make the model draw
   text or marks are always left out: `watermark`, `signature`,
   `artist name`, `patreon username`, `twitter username`, `web address`,
@@ -139,8 +146,10 @@ down to the extensions area and expand **Anima Prompt Studio**.
 2. Press **Tag image**. The first time the model loads (a few seconds); the
    status line then shows how many tags were found and whether the GPU was
    used.
-3. Look at the tag list: uncheck what you don't want. The **Positive prompt**
-   box updates by itself.
+3. Look at the tag list: uncheck what you don't want (**Select all** /
+   **Deselect all** do it for the whole list). The **Positive prompt** box
+   updates by itself. Tags you type into that box are added to the list when
+   you click outside it.
 4. Press **Send positive to Forge** (or *Send both*), then **Generate** as usual.
 
 ### 3. From a Danbooru post
@@ -426,7 +435,41 @@ recognized by their last word: `white dress`, `black pantyhose`,
 
 People counts (`1girl`, `solo`…), pose, expression, background, objects
 (`holding sword`, `bow (weapon)`) and artist tags are kept by both buttons,
-as are the tags you added from the browser.
+as are the tags you added from the browser or typed by hand.
+
+### Select all, Deselect all and typed tags
+
+**Select all** and **Deselect all** (next to the *Remove* buttons) check or
+uncheck every tag of the list. With two or more characters, *Select all*
+leaves `solo`/`1girl` unchecked when *Keep the people count right* turned
+them off, since they would contradict the characters; check them by hand if
+you want them.
+
+The *Positive prompt* box can be edited by hand. When you click outside it,
+the tag list is brought in step with what you wrote:
+
+- a tag you typed is checked if it is already in the list, otherwise it is
+  added at the end of the list, checked; commas and line breaks separate tags;
+- a tag you deleted from the text is unchecked (a tag you had typed yourself
+  leaves the list);
+- the prompt is then rebuilt from the list, so typed tags move to the end and
+  get the same formatting as the others (parentheses escaping, underscores).
+  The default prefix is not added to the list.
+
+**Swapping LoRAs or other prefix tags.** With *Prefix tags deleted from the
+Positive prompt stay deleted* (under the prompt boxes, on by default), a tag
+of the default prefix that you delete from the text stays out of the prompt,
+even when you check or uncheck tags later. To use another LoRA, delete the
+old `<lora:…>` and type the new one: the new one joins the tag list, the old
+one is gone, and the saved prefix is not changed. Typing a deleted prefix tag
+again brings it back; unticking the option, or saving new *Default prompts*,
+brings back the whole prefix. With the option off, the prefix is always
+added in full.
+
+Typed tags stay when you tag another image or analyze another post, like the
+characters and artists, and *Remove character tags* / *Remove clothing* never
+uncheck them. Text written into the box by *Refine with LLM* is not read back
+into the list unless you edit it.
 
 #### Data
 

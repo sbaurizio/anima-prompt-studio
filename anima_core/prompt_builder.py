@@ -48,11 +48,13 @@ def rating_label(code: str) -> str:
     return RATING_LABEL.get((code or "").lower().strip(), code or "unknown")
 
 
-def build_positive(tags: Iterable[str], cfg, dedupe: bool | None = None) -> str:
+def build_positive(tags: Iterable[str], cfg, dedupe: bool | None = None,
+                   drop_prefix: Iterable[str] = ()) -> str:
     """Join the default prefix with the normalized tags.
 
     `dedupe`: False keeps a repeated tag (two characters that share "blue
     hair" keep one each), None follows *Settings → Output*.
+    `drop_prefix`: prefix tags left out (deleted from the prompt by hand).
     """
     opts = {
         "underscores": bool(cfg.get("output", "underscores", default=False)),
@@ -74,6 +76,8 @@ def build_positive(tags: Iterable[str], cfg, dedupe: bool | None = None) -> str:
     prefix_tags = normalize_tags(
         [p.strip() for p in prefix.split(",") if p.strip()], **opts
     )
+    dropped = {ci_key(t) for t in drop_prefix}
+    prefix_tags = [t for t in prefix_tags if ci_key(t) not in dropped]
     if prefix_tags:
         # the prefix never repeats a tag of the body, and the body is left as is
         body_keys = {ci_key(t) for t in body}
